@@ -1,3 +1,4 @@
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +21,32 @@ int buffer_pitch;
 
 // Number of uint64_t's before the start of the actual image data in each row
 int buffer_offset = 2;
+
+static inline uint32_t scale_8_9_rgb(uint32_t in_buf)
+{
+    // Replace /9 with mul+shift approx to avoid divides:
+    // 227/256 ≈ 0.8867 ~ 8/9 (0.8889). Good enough for video.
+    auto scale = [](uint32_t c) -> uint32_t {
+        return (c * 227u + 128u) >> 8; // 0..255
+    };
+
+    const uint32_t r =  scale( in_buf        & 0xffu);
+    const uint32_t g = (scale((in_buf >> 8)  & 0xffu) << 8);
+    const uint32_t b = (scale((in_buf >> 16) & 0xffu) << 16);
+    return r | g | b;
+}
+
+void apply_masked_bleed_64(uint64_t m, const uint32_t* in0, uint32_t* out0)
+{
+    while (m) {
+        const unsigned k = std::countr_zero(m);
+        const uint32_t in_buf = in0[k];
+        const uint32_t scaled = scale_8_9_rgb(in_buf);
+        out0[k] |= scaled;
+
+        m &= (m - 1); // clear lowest set bit
+    }
+}
 
 bool load_image(const char* filename)
 {
@@ -82,10 +109,10 @@ void downshift_and_xor(std::vector<uint64_t>& src, std::vector<uint64_t>& dest)
 	// Copy src into dest as a starting point (less than 1 us)
 	dest = src;
 
-	auto in_line = src.data() + buffer_offset + buffer_pitch;
+	auto __restrict in_line = src.data() + buffer_offset + buffer_pitch;
 
 	// Start writing from the second row
-	auto out_line = dest.data() + buffer_offset + buffer_pitch * 2;
+	auto __restrict out_line = dest.data() + buffer_offset + buffer_pitch * 2;
 
 	for (auto y = 0; y < (image_height - 1); ++y) {
 		auto in  = in_line;
@@ -251,45 +278,34 @@ void erode_vert(std::vector<uint64_t>& src, std::vector<uint64_t>& dest)
 void deinterlace(std::vector<uint32_t>& src, std::vector<uint64_t>& mask,
                  std::vector<uint32_t>& dest)
 {
-	dest = src;
+    dest = src;
 
-	auto in        = src.data();
-	auto mask_line = mask.data() + buffer_offset + buffer_pitch * 2;
-	auto out       = dest.data() + image_width;
+    auto* __restrict in        = src.data();
+    auto* __restrict mask_line = mask.data() + buffer_offset + buffer_pitch * 2;
+    auto* __restrict out       = dest.data() + image_width;
 
-	for (auto y = 0; y < (image_height - 1); ++y) {
-		auto mask = mask_line;
+    const int blocks_per_line = image_width / 64;
 
-		for (auto x = 0; x < image_width / 64; ++x) {
-			auto m = *mask;
+    for (auto y = 0; y < (image_height - 1); ++y) {
+        auto* __restrict mptr = mask_line;
 
-			for (auto x = 0; x < 64; ++x) {
-				if (m & 1) {
-					const auto in_buf = *in;
+        // in/out already point at the correct starting pixel for this row pair.
+        for (int bx = 0; bx < blocks_per_line; ++bx) {
+            const uint64_t m = mptr[bx];
+            if (m) {
+                // 64 pixels = 64 uint32_t
+                apply_masked_bleed_64(m, in + bx * 64, out + bx * 64);
+            }
+        }
 
-					// Deinterlacing strength params
-					//
-					// low     1 / 2
-					// medium  2 / 3
-					// high    4 / 5
-					// subtle  8 / 9
-					// full    1 / 1
+        // Advance to next scanline pair (your original code advances mask_line;
+        // you also need to advance in/out by a row each iteration; the old inner
+        // loop did it implicitly).
+        in  += image_width;
+        out += image_width;
 
-					uint64_t scaled = 0;
-					scaled |=   (in_buf        & 0xff) * 8 / 9;
-					scaled |= (((in_buf >> 8)  & 0xff) * 8 / 9) << 8;
-					scaled |= (((in_buf >> 16) & 0xff) * 8 / 9) << 16;
-
-					*out |= scaled;
-				}
-				m >>= 1;
-				++out;
-				++in;
-			}
-			++mask;
-		}
-		mask_line += buffer_pitch;
-	}
+        mask_line += buffer_pitch;
+    }
 }
 
 #define WRITE_PASSES
